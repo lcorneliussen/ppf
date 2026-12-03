@@ -1,0 +1,22 @@
+# ppf — past, present, future
+
+Each kind of knowledge lives in one place:
+
+- **past** lives in git: commit messages and PR text
+- **present** lives in the code: names, types, tests, and the rules agents follow
+- **future** lives in your tracker, pointing at the code, never the other way round
+
+Comments and Markdown beside the code are copies, and nothing keeps a copy true.
+`ppf.py` accepts the ones that exist today on a shrink-only oklist and fails on
+every new or changed one. Agents may remove them, never add or reword them.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lcorneliussen/ppf/<sha>/ppf.py -o ppf.py
+python3 ppf.py comments --init          # once: accept the comments you have
+python3 ppf.py comments --base origin/main
+python3 ppf.py markdown --base origin/main
+python3 ppf.py --help
+```
+
+One file, Python 3.8+, no dependencies. Pin a commit SHA.
+Comments: C# today. Markdown: any repository.
