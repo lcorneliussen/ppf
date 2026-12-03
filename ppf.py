@@ -26,6 +26,7 @@ from collections import Counter, defaultdict
 STRING_START = re.compile(r'(\$*)(@?)(\$*)("+)')
 WS = re.compile(r"\s+")
 KEEP = "keep:"
+VERSION = "dev"
 
 
 def csharp_comments(src):
@@ -406,6 +407,7 @@ def self_test():
 def parser():
     ap = argparse.ArgumentParser(prog="ppf.py", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"ppf {VERSION}")
     sub = ap.add_subparsers(dest="check", required=True)
 
     def check(name, oklist, help):

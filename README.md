@@ -11,12 +11,13 @@ Comments and Markdown beside the code are copies, and nothing keeps a copy true.
 every new or changed one. Agents may remove them, never add or reword them.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/lcorneliussen/ppf/<sha>/ppf.py -o ppf.py
+curl -fsSL https://github.com/lcorneliussen/ppf/releases/download/v0.1.0/ppf.py -o ppf.py
 python3 ppf.py comments --init          # once: accept the comments you have
 python3 ppf.py comments --base origin/main
 python3 ppf.py markdown --base origin/main
 python3 ppf.py --help
 ```
 
-One file, Python 3.8+, no dependencies. Pin a commit SHA.
+One file, Python 3.10+, no dependencies. Pin a release: updating is a
+deliberate change to the version in your CI, never a surprise.
 Comments: C# today. Markdown: any repository.
