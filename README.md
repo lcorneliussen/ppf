@@ -24,6 +24,13 @@ python3 ppf.py markdown --base origin/main
 python3 ppf.py --help
 ```
 
+`ppf.py rules` prints what an agent does when it meets a copy or a
+contradiction. Point at it from `AGENTS.md`, never copy it:
+
+```md
+Comments, docs and other copies: follow `python3 ppf.py rules`.
+```
+
 Settings live in `.ppf/config` (`comments.directive`, `comments.lang`,
 `markdown.exempt`), written by `--init` from its flags and read on every run, so
 CI and local runs call ppf the same way, without flags.

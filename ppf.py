@@ -15,6 +15,7 @@ on every new or changed one.
   ppf.py <check> --init              accept what exists, once
   ppf.py <check> --prune             after deleting, moving or renaming
   ppf.py <check> --accept            add new items; growth needs a reviewer
+  ppf.py rules                       the rules for agents, to point at from AGENTS.md
   ppf.py self-test
 """
 import argparse
@@ -411,6 +412,37 @@ Delete these lines. Instead:
 
 MARKDOWN_EXEMPT = ["AGENTS.md", "CLAUDE.md", ".claude/*"]
 
+RULES = """\
+ppf rules: one owner per fact. Every other copy is generated from it, points at
+it, or is deleted.
+
+Which source wins, highest first:
+  1. running code and its tests
+  2. contracts generated from the code (schemas, --help, references)
+  3. git history (why it changed) and the tracker (what is still to do)
+  4. comments, READMEs and docs
+Prose never overrides code. Where they disagree, the code is right and the
+prose is stale.
+
+When you meet a copy or a contradiction:
+  - Check it against the code. Fix the owner, delete the copy, then run
+    `ppf.py <check> --prune`.
+  - Never add a caveat explaining stale prose. Never edit only the copy.
+  - State each agent rule once; replace a repeat with a pointer to it.
+
+Where new knowledge goes:
+  what the code does       -> names and types
+  what it must keep doing  -> a test whose name says it
+  why it changed           -> the commit message and PR text
+  what is still to do      -> an issue in the tracker
+  a fact the code cannot express (a platform or upstream quirk)
+                           -> a comment that is only a link to its owner
+
+Never write a new comment or Markdown line to explain code. If one has to stay
+anyway, say so in the PR: `ppf.py <check> --accept` adds it, and only a
+reviewer accepts that growth. Agents do not accept it themselves.
+"""
+
 CONFIG = ".ppf/config"
 CONFIG_HEADER = """\
 # ppf settings, read on every run so CI and local runs agree.
@@ -716,6 +748,7 @@ def parser():
     m = check("markdown", ".ppf/markdown.oklist", "fail on new or changed Markdown lines")
     m.add_argument("--exempt", action="append", metavar="GLOB",
                    help=f"path or file-name glob to skip, repeatable (default: {' '.join(MARKDOWN_EXEMPT)})")
+    sub.add_parser("rules", help="print the rules for agents working in this repository")
     sub.add_parser("self-test", help="run the lexer cases")
     return ap
 
@@ -724,6 +757,9 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if args.check == "self-test":
         return self_test()
+    if args.check == "rules":
+        print(RULES, end="")
+        return 0
     os.chdir(git_root())
     settings = read_config()
     if args.check == "comments":
