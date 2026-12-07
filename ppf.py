@@ -9,13 +9,15 @@ Comments and Markdown beside the code are copies, and nothing keeps a copy
 true. ppf accepts the ones that exist today on a shrink-only oklist and fails
 on every new or changed one.
 
-  ppf.py comments [--base <ref>]     fail on new or changed C# comments
+  ppf.py comments [--base <ref>]     fail on new or changed comments
+                                     (C#, Go, JavaScript, TypeScript, Python)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --init              accept what exists, once
   ppf.py <check> --prune             after deleting, moving or renaming
   ppf.py self-test
 """
 import argparse
+import bisect
 import fnmatch
 import os
 import re
@@ -173,8 +175,209 @@ CSHARP_CASES = [
     ('int q = 1/2; // x', ["// x"]),
 ]
 
+def c_like(spec):
+    """A lexer for a language described by spec, yielding (line, text) per comment.
+
+    spec keys:
+      line       line comment openers, e.g. ("//",)
+      block      (open, close) pairs, e.g. (("/*", "*/"),)
+      strings    (open, close, escapes, multiline, hole) per literal, where hole
+                 opens code inside the literal that a matching } closes
+      regex      True where a / in operand position starts a regex literal
+      directive  regex for comments that are instructions to a tool, not prose
+      generated  regex that marks a whole file as generated
+    """
+    strings = sorted(spec.get("strings", ()), key=lambda s: -len(s[0]))
+    directive, generated = spec.get("directive"), spec.get("generated")
+
+    def lex(src):
+        if generated and generated.search(src):
+            return
+        newlines = [m.start() for m in re.finditer("\n", src)]
+        for start, text in c_like_scan(src, spec, strings):
+            if directive and directive.match(text):
+                continue
+            yield bisect.bisect_left(newlines, start) + 1, text
+
+    return lex
+
+
+REGEX_AFTER_WORD = {"return", "typeof", "case", "do", "else", "in", "of", "new",
+                    "delete", "void", "throw", "yield", "await", "instanceof"}
+
+
+def c_like_scan(src, spec, strings):
+    n = len(src)
+    i, prev, word = 0, "", ""
+    holes = []
+
+    def literal(j, s):
+        nonlocal prev, word
+        end, hole = literal_end(src, j, s)
+        if hole:
+            holes.append([s, 0])
+        prev, word = '"', ""
+        return end
+
+    while i < n:
+        c = src[i]
+        if c.isspace():
+            i += 1
+            continue
+        if holes and c == "{":
+            holes[-1][1] += 1
+        elif holes and c == "}":
+            if holes[-1][1] == 0:
+                i = literal(i + 1, holes.pop()[0])
+                continue
+            holes[-1][1] -= 1
+        end = comment_end(src, i, spec)
+        if end:
+            yield i, src[i:end]
+            i = end
+            continue
+        s = next((s for s in strings if src.startswith(s[0], i)), None)
+        if s:
+            i = literal(i + len(s[0]), s)
+            continue
+        if (c == "/" and spec.get("regex")
+                and (prev == "" or prev in "(,=:[!&|?{};+-*%<>~^" or word in REGEX_AFTER_WORD)):
+            i = regex_end(src, i + 1)
+            prev, word = '"', ""
+            continue
+        if c.isalnum() or c in "_$":
+            j = i
+            while j < n and (src[j].isalnum() or src[j] in "_$"):
+                j += 1
+            prev, word, i = "a", src[i:j], j
+            continue
+        prev, word = c, ""
+        i += 1
+
+
+def comment_end(src, i, spec):
+    for opener in spec.get("line", ()):
+        if src.startswith(opener, i):
+            j = src.find("\n", i)
+            return len(src) if j < 0 else j
+    for opener, closer in spec.get("block", ()):
+        if src.startswith(opener, i):
+            j = src.find(closer, i + len(opener))
+            return len(src) if j < 0 else j + len(closer)
+    return 0
+
+
+def literal_end(src, i, s):
+    """Scan a literal body from i: (index past its end, False) or (index inside a hole, True)."""
+    _, close, escapes, multiline, hole = s
+    n = len(src)
+    while i < n:
+        if escapes and src[i] == "\\":
+            i += 2
+            continue
+        if src.startswith(close, i):
+            return i + len(close), False
+        if hole and src.startswith(hole, i):
+            return i + len(hole), True
+        if src[i] == "\n" and not multiline:
+            return i, False
+        i += 1
+    return n, False
+
+
+def regex_end(src, i):
+    in_class = False
+    while i < len(src):
+        c = src[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "\n":
+            return i
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+        elif c == "/":
+            return i + 1
+        i += 1
+    return len(src)
+
+
+GO = {
+    "line": ("//",),
+    "block": (("/*", "*/"),),
+    "strings": (("`", "`", False, True, None), ('"', '"', True, False, None),
+                ("'", "'", True, False, None)),
+    "directive": re.compile(r"//([a-z0-9]+:[a-z0-9]|line |extern |export |nolint\b)|// \+build"),
+    "generated": re.compile(r"^// Code generated .* DO NOT EDIT\.$", re.M),
+}
+
+GO_CASES = [
+    ('x := 1 // x', ["// x"]),
+    ('/* a\n b */ var c int', ["/* a\n b */"]),
+    ('s := "a // b /* c */" // x', ["// x"]),
+    ('s := `a // b\n/* c */` // x', ["// x"]),
+    ("r := '\"' // x", ["// x"]),
+    ("r := '\\'' // x", ["// x"]),
+    ('s := "\\"// no" // x', ["// x"]),
+    ('q := 1/2 // x', ["// x"]),
+    ('//go:build linux\n//go:embed a.txt\nvar a string // x', ["// x"]),
+    ('// +build linux\n//nolint:errcheck\n//line a.go:1\n//nolint', []),
+    ('//revive:disable\n//export F\n// go:build is prose\n// see: x', ["// go:build is prose", "// see: x"]),
+    ('// Code generated by x. DO NOT EDIT.\n\npackage p // x', []),
+]
+
+PYTHON = {
+    "line": ("#",),
+    "strings": (('"""', '"""', True, True, None), ("'''", "'''", True, True, None),
+                ('"', '"', True, False, None), ("'", "'", True, False, None)),
+    "directive": re.compile(r"#!|#.*coding[:=]|# ?(type:|noqa|pragma|fmt:|pylint:|mypy:)"),
+}
+
+PYTHON_CASES = [
+    ('a = 1  # x', ["# x"]),
+    ('s = "a # b"  # x', ["# x"]),
+    ("s = '''a\n# no\n'''  # x", ["# x"]),
+    ('s = """a "" # no"""  # x', ["# x"]),
+    ('s = r"\\"#"  # x', ["# x"]),
+    ('s = f"{a}#"  # x', ["# x"]),
+    ('#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\nimport a  # noqa', []),
+    ('a = b  # type: int', []),
+]
+
+JAVASCRIPT = {
+    "line": ("//",),
+    "block": (("/*", "*/"),),
+    "strings": (("`", "`", True, True, "${"), ('"', '"', True, False, None),
+                ("'", "'", True, False, None)),
+    "regex": True,
+    "directive": re.compile(r"/// ?<reference|//\s*(@ts-|eslint-|prettier-ignore)"
+                            r"|/\*\s*(eslint|global |istanbul|webpack|[#@]__PURE__)"),
+}
+
+JAVASCRIPT_CASES = [
+    ('let a = 1; // x', ["// x"]),
+    ('/** a\n * b */ function c() {}', ["/** a\n * b */"]),
+    ('const s = "a // b"; // x', ["// x"]),
+    ("const s = 'a /* b */'; // x", ["// x"]),
+    ('const s = `a // ${b /* h */} ${`c // ${d}`} //no`; // x', ["/* h */", "// x"]),
+    ('const s = `${ {a: 1}.a } // no`; // x', ["// x"]),
+    ('const r = /\\/\\/[/]/g; // x', ["// x"]),
+    ('if (/\\/\\//.test(a)) {} // x', ["// x"]),
+    ('return /\\/\\//; // x', ["// x"]),
+    ('const q = a / b / c; // x', ["// x"]),
+    ('const q = (a) / 2; // x', ["// x"]),
+    ('#!/usr/bin/env node\nconst a = this.#b; // x', ["// x"]),
+    ('// @ts-ignore\n/* eslint-disable */\nx(/*#__PURE__*/ y()); // x', ["// x"]),
+]
+
 LANGUAGES = {
     "csharp": (["*.cs"], csharp_comments, CSHARP_CASES),
+    "go": (["*.go"], c_like(GO), GO_CASES),
+    "javascript": (["*.js", "*.mjs", "*.cjs", "*.jsx"], c_like(JAVASCRIPT), JAVASCRIPT_CASES),
+    "python": (["*.py", "*.pyi"], c_like(PYTHON), PYTHON_CASES),
+    "typescript": (["*.ts", "*.mts", "*.cts", "*.tsx"], c_like(JAVASCRIPT), []),
 }
 
 COMMENTS_ADVICE = """\
@@ -188,8 +391,9 @@ Delete these. Say it where it cannot drift:
   why it changed           -> the commit message and PR text
   what is still to do      -> an issue in the tracker
 
-The one exception is a comment starting `keep: <reason>` (`// keep: ...`).
-Whether it stays is a reviewer's call; agents do not write one unless asked."""
+The one exception is a comment starting `keep: <reason>` (`// keep: ...`,
+`# keep: ...`). Whether it stays is a reviewer's call; agents do not write one
+unless asked."""
 
 MARKDOWN_ADVICE = """\
 Why: Markdown beside the code is a second copy of it, and nothing keeps the
@@ -222,20 +426,22 @@ def tracked(globs):
 
 
 def keep_marked(text):
-    body = text.lstrip("/*! ")
+    body = text.lstrip("/*!# ")
     return body.startswith(KEEP) and body[len(KEEP):].strip() != ""
 
 
-def scan_comments(lang):
-    globs, lexer, _ = LANGUAGES[lang]
+def scan_comments(langs, directives=()):
+    directives = [re.compile(d) for d in directives]
     found = []
-    for path in tracked(globs):
-        with open(path, encoding="utf-8-sig", errors="replace") as f:
-            src = f.read()
-        for line, text in lexer(src):
-            text = normalise(text)
-            if not keep_marked(text):
-                found.append((path, line, text))
+    for lang in langs:
+        globs, lexer, _ = LANGUAGES[lang]
+        for path in tracked(globs):
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                src = f.read()
+            for line, text in lexer(src):
+                text = normalise(text)
+                if not keep_marked(text) and not any(d.search(text) for d in directives):
+                    found.append((path, line, text))
     return found
 
 
@@ -420,7 +626,10 @@ def parser():
         return p
 
     c = check("comments", ".ppf/comments.oklist", "fail on new or changed comments")
-    c.add_argument("--lang", choices=sorted(LANGUAGES), default="csharp")
+    c.add_argument("--lang", action="append", choices=sorted(LANGUAGES),
+                   help="language to check, repeatable (default: all of them)")
+    c.add_argument("--directive", action="append", default=[], metavar="REGEX",
+                   help="a comment this matches is input to a tool, not prose; repeatable")
     m = check("markdown", ".ppf/markdown.oklist", "fail on new or changed Markdown lines")
     m.add_argument("--exempt", action="append", metavar="GLOB",
                    help=f"path or file-name glob to skip, repeatable (default: {' '.join(MARKDOWN_EXEMPT)})")
@@ -434,7 +643,7 @@ def main(argv=None):
         return self_test()
     os.chdir(git_root())
     if args.check == "comments":
-        return enforce(args, scan_comments(args.lang), "comments",
+        return enforce(args, scan_comments(args.lang or sorted(LANGUAGES), args.directive), "comments",
                        "a new comment needs `keep: <reason>` instead.", COMMENTS_ADVICE)
     return enforce(args, scan_markdown(args.exempt or MARKDOWN_EXEMPT), "Markdown lines",
                    "put what is into the code, what will be into the tracker.", MARKDOWN_ADVICE)
