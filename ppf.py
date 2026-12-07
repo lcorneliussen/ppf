@@ -14,6 +14,7 @@ on every new or changed one.
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --init              accept what exists, once
   ppf.py <check> --prune             after deleting, moving or renaming
+  ppf.py <check> --accept            add new items; growth needs a reviewer
   ppf.py self-test
 """
 import argparse
@@ -27,7 +28,7 @@ from collections import Counter, defaultdict
 
 STRING_START = re.compile(r'(\$*)(@?)(\$*)("+)')
 WS = re.compile(r"\s+")
-KEEP = "keep:"
+POINTER = re.compile(r"(https?://\S+|[\w.-]+/[\w.-]+#\d+|#\d+|RFC ?\d+|CVE-\d{4}-\d+)$", re.I)
 VERSION = "dev"
 
 
@@ -391,9 +392,10 @@ Delete these. Say it where it cannot drift:
   why it changed           -> the commit message and PR text
   what is still to do      -> an issue in the tracker
 
-The one exception is a comment starting `keep: <reason>` (`// keep: ...`,
-`# keep: ...`). Whether it stays is a reviewer's call; agents do not write one
-unless asked."""
+A fact the code cannot express, such as a platform or upstream quirk: link to
+its owner instead. A comment that is only a link (URL, issue, RFC or CVE id)
+passes. If a comment has to stay anyway, `--accept` adds it to the oklist and
+the pull request needs a reviewer to accept that growth; agents never do."""
 
 MARKDOWN_ADVICE = """\
 Why: Markdown beside the code is a second copy of it, and nothing keeps the
@@ -425,9 +427,15 @@ def tracked(globs):
     return sorted(p for p in out.split("\0") if p and os.path.isfile(p))
 
 
-def keep_marked(text):
-    body = text.lstrip("/*!# ")
-    return body.startswith(KEEP) and body[len(KEEP):].strip() != ""
+def comment_body(text):
+    body = re.sub(r"^[/#*!]+", "", text)
+    body = re.sub(r"\*+/$", "", body)
+    return re.sub(r"(^|\s)\*(?=\s|$)", " ", body).strip()
+
+
+def pointer_only(text):
+    words = [w.strip(",;()<>") for w in re.sub(r"\bRFC (\d)", r"RFC\1", comment_body(text), flags=re.I).split()]
+    return bool(words) and all(POINTER.match(w) for w in words if w)
 
 
 def scan_comments(langs, directives=()):
@@ -440,7 +448,7 @@ def scan_comments(langs, directives=()):
                 src = f.read()
             for line, text in lexer(src):
                 text = normalise(text)
-                if not keep_marked(text) and not any(d.search(text) for d in directives):
+                if not pointer_only(text) and not any(d.search(text) for d in directives):
                     found.append((path, line, text))
     return found
 
@@ -531,10 +539,11 @@ def base_oklist(ref, path):
 
 def header(noun, command, instead):
     return (
-        f"# Existing {noun} accepted by `ppf.py {command}`.\n"
-        f"# This list only shrinks. Delete {noun}, then run\n"
+        f"# {noun.capitalize()} accepted by `ppf.py {command}`.\n"
+        f"# This list shrinks. Delete {noun}, then run\n"
         f"#   ppf.py {command} --prune\n"
-        f"# Never add lines: {instead}\n"
+        f"# Do not add lines: {instead}\n"
+        f"# Only a reviewer accepts growth (`ppf.py {command} --accept`, then --accept-growth in CI).\n"
     )
 
 
@@ -561,6 +570,15 @@ def enforce(args, found, noun, instead, advice):
             print(f"{len(new)} {noun} are not on the oklist and were not added; delete them")
         return 0
 
+    if args.accept:
+        write_oklist(path, head, kept + [(p, t) for p, _, t in new])
+        print(f"{path}: {len(oklist)} -> {len(kept) + len(new)} entries; added:")
+        for p, line, text in new:
+            print(f"  {p}:{line}: {text[:160]}")
+        if new:
+            print("The pull request now needs a reviewer to accept this growth.")
+        return 0
+
     failed = False
     if new:
         failed = True
@@ -581,12 +599,16 @@ def enforce(args, found, noun, instead, advice):
             print(f"note: {args.base} has no {path}; skipping the grow check")
         else:
             grown = Counter(t for _, t in oklist) - Counter(t for _, t in before)
-            if grown:
+            if grown and args.accept_growth:
+                print(f"{path} gained {sum(grown.values())} entries over {args.base},"
+                      " accepted by a reviewer:")
+            elif grown:
                 failed = True
                 print(f"{path} gained {sum(grown.values())} entries over {args.base}."
-                      " The list only shrinks:")
-                for text in sorted(grown):
-                    print(f"  + {text[:160]}")
+                      " Only a reviewer accepts growth (--accept-growth):")
+            for text in sorted(grown):
+                print(f"  + {text[:160]}")
+            if grown:
                 print()
 
     if failed:
@@ -595,8 +617,27 @@ def enforce(args, found, noun, instead, advice):
     return 0
 
 
+POINTER_CASES = [
+    ("// https://github.com/a/b/issues/1", True),
+    ("# https://example.com/x, https://example.com/y", True),
+    ("/* RFC 9110 */", True),
+    ("// CVE-2024-1234", True),
+    ("// owner/repo#12", True),
+    ("/**\n * https://example.com/doc\n */", True),
+    ("// see https://example.com", False),
+    ("// macOS volumes ignore case: https://example.com", False),
+    ("// #12 is why", False),
+    ("//", False),
+]
+
+
 def self_test():
     failed = total = 0
+    for text, want in POINTER_CASES:
+        total += 1
+        if pointer_only(normalise(text)) != want:
+            failed += 1
+            print(f"FAIL pointer {text!r}: want {want}")
     for lang, (_, lexer, cases) in LANGUAGES.items():
         for src, want in cases:
             total += 1
@@ -606,7 +647,7 @@ def self_test():
                 print(f"FAIL {lang} {src!r}\n  want {want}\n  got  {got}")
     if failed:
         return 1
-    print(f"lexer ok: {total} cases")
+    print(f"self-test ok: {total} cases")
     return 0
 
 
@@ -620,8 +661,12 @@ def parser():
         p = sub.add_parser(name, help=help)
         p.add_argument("--base", help="git ref whose oklist this one may not grow past")
         p.add_argument("--oklist", default=oklist, help=f"default: {oklist}")
+        p.add_argument("--accept-growth", action="store_true",
+                       help="with --base: let the oklist grow, listing what a reviewer accepted")
         mode = p.add_mutually_exclusive_group()
         mode.add_argument("--prune", action="store_true", help="drop entries that are gone")
+        mode.add_argument("--accept", action="store_true",
+                          help="prune, and add the new items; a reviewer must accept the growth")
         mode.add_argument("--init", action="store_true", help="write the oklist from scratch, once")
         return p
 
@@ -644,7 +689,7 @@ def main(argv=None):
     os.chdir(git_root())
     if args.check == "comments":
         return enforce(args, scan_comments(args.lang or sorted(LANGUAGES), args.directive), "comments",
-                       "a new comment needs `keep: <reason>` instead.", COMMENTS_ADVICE)
+                       "say it in names, types, tests, git or the tracker instead.", COMMENTS_ADVICE)
     return enforce(args, scan_markdown(args.exempt or MARKDOWN_EXEMPT), "Markdown lines",
                    "put what is into the code, what will be into the tracker.", MARKDOWN_ADVICE)
 

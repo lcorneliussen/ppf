@@ -10,6 +10,12 @@ Comments and Markdown beside the code are copies, and nothing keeps a copy true.
 `ppf.py` accepts the ones that exist today on a shrink-only oklist and fails on
 every new or changed one. Agents may remove them, never add or reword them.
 
+A fact the code cannot express is a link to its owner: a comment that is only a
+URL, issue, RFC or CVE id passes. Anything else that has to stay is accepted in
+review: `ppf.py comments --accept` adds it to the oklist, and CI passes the
+growth only with `--accept-growth`, which it sets on a reviewer's signal such
+as a label.
+
 ```sh
 curl -fsSL https://github.com/lcorneliussen/ppf/releases/download/v0.1.0/ppf.py -o ppf.py
 python3 ppf.py comments --init          # once: accept the comments you have
