@@ -6,16 +6,16 @@
   future   -> the tracker: issues and plans that point at the code
 
 Comments and Markdown beside the code are copies, and nothing keeps a copy
-true. ppf accepts the ones that exist today on a shrink-only oklist and fails
-on every new or changed one.
+true. ppf compares the working tree with its base branch and fails on every
+comment or Markdown line the base did not have. Existing ones may stay, and
+deleting them is always free; adding or rewording one needs a reviewer.
 
   ppf.py comments [--base <ref>]     fail on new or changed comments
                                      (C#, Go, JS/TS, Python, shell, YAML, Dockerfile,
                                       Terraform, Bicep)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
-  ppf.py <check> --init              accept what exists, once
-  ppf.py <check> --prune             after deleting, moving or renaming
-  ppf.py <check> --accept            add new items; growth needs a reviewer
+  ppf.py <check> --accept            pass anyway; CI sets it on a reviewer's signal
+  ppf.py <check> --list              every comment or line there is today
   ppf.py rules                       the rules for agents, to point at from AGENTS.md
   ppf.py self-test
 """
@@ -565,8 +565,8 @@ Delete these. Say it where it cannot drift:
 
 A fact the code cannot express, such as a platform or upstream quirk: link to
 its owner instead. A comment that is only a link (URL, issue, RFC or CVE id)
-passes. If a comment has to stay anyway, `--accept` adds it to the oklist and
-the pull request needs a reviewer to accept that growth; agents never do."""
+passes. If a comment has to stay anyway, say why in the pull request: only a
+reviewer accepts it, and agents never do."""
 
 MARKDOWN_ADVICE = """\
 Why: Markdown beside the code is a second copy of it, and nothing keeps the
@@ -595,8 +595,7 @@ Prose never overrides code. Where they disagree, the code is right and the
 prose is stale.
 
 When you meet a copy or a contradiction:
-  - Check it against the code. Fix the owner, delete the copy, then run
-    `ppf.py <check> --prune`.
+  - Check it against the code. Fix the owner and delete the copy.
   - Never add a caveat explaining stale prose. Never edit only the copy.
   - State each agent rule once; replace a repeat with a pointer to it.
 
@@ -609,32 +608,75 @@ Where new knowledge goes:
                            -> a comment that is only a link to its owner
 
 Never write a new comment or Markdown line to explain code. If one has to stay
-anyway, say so in the PR: `ppf.py <check> --accept` adds it, and only a
-reviewer accepts that growth. Agents do not accept it themselves.
+anyway, say so in the PR: only a reviewer accepts it. Agents do not accept it
+themselves.
 """
 
 CONFIG = ".ppf/config"
-CONFIG_HEADER = """\
-# ppf settings, read on every run so CI and local runs agree.
-# One `<check>.<setting> = <value>` per line; repeat a setting for more values.
-#   comments.lang, comments.directive, markdown.exempt
-# A flag on the command line replaces that setting for one run.
-"""
 
 
 def normalise(text):
     return WS.sub(" ", text).strip()
 
 
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+
 def git_root():
-    return subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True,
-                          capture_output=True, text=True).stdout.strip()
+    return git("rev-parse", "--show-toplevel").decode().strip()
 
 
-def tracked(globs):
-    out = subprocess.run(["git", "ls-files", "-z", "--", *globs], check=True,
-                         capture_output=True).stdout.decode()
-    return sorted(p for p in out.split("\0") if p and os.path.isfile(p))
+def decode(data):
+    return data.decode("utf-8-sig", errors="replace")
+
+
+class WorkTree:
+    """The checked-out files git tracks, as they are on disk."""
+
+    name = "the working tree"
+
+    def __init__(self):
+        out = git("ls-files", "-z").decode()
+        self.paths = sorted(p for p in out.split("\0") if p and os.path.isfile(p))
+
+    def read(self, paths):
+        texts = {}
+        for path in paths:
+            with open(path, "rb") as f:
+                texts[path] = decode(f.read())
+        return texts
+
+
+class Commit:
+    """The files of one commit, read from git objects."""
+
+    def __init__(self, ref):
+        self.name = ref
+        self.blobs = {}
+        for entry in git("ls-tree", "-r", "-z", ref).decode().split("\0"):
+            meta, _, path = entry.partition("\t")
+            if path and meta.split()[1] == "blob":
+                self.blobs[path] = meta.split()[2]
+        self.paths = sorted(self.blobs)
+
+    def read(self, paths):
+        paths = list(paths)
+        if not paths:
+            return {}
+        out = subprocess.run(["git", "cat-file", "--batch"], check=True, capture_output=True,
+                             input="".join(f"{self.blobs[p]}\n" for p in paths).encode()).stdout
+        texts, i = {}, 0
+        for path in paths:
+            end = out.index(b"\n", i)
+            size = int(out[i:end].split()[2])
+            texts[path] = decode(out[end + 1:end + 1 + size])
+            i = end + 2 + size
+        return texts
+
+
+def matching(paths, globs):
+    return [p for p in paths if any(fnmatch.fnmatchcase(p, g) for g in globs)]
 
 
 def comment_body(text):
@@ -648,14 +690,12 @@ def pointer_only(text):
     return bool(words) and all(POINTER.match(w) for w in words if w)
 
 
-def by_shebang():
-    """Extensionless tracked scripts, keyed by the language their #! line names."""
+def by_shebang(tree):
+    """Extensionless scripts, keyed by the language their #! line names."""
     found = defaultdict(list)
-    for path in tracked([]):
-        if "." in os.path.basename(path):
-            continue
-        with open(path, "rb") as f:
-            first = f.readline(200).decode("utf-8", "replace")
+    bare = [p for p in tree.paths if "." not in os.path.basename(p)]
+    for path, src in tree.read(bare).items():
+        first = src[:200].partition("\n")[0]
         for pattern, lang in SHEBANGS:
             if pattern.match(first):
                 found[lang].append(path)
@@ -663,15 +703,13 @@ def by_shebang():
     return found
 
 
-def scan_comments(langs, directives=()):
+def scan_comments(tree, langs, directives=()):
     directives = [re.compile(d) for d in directives]
-    scripts = by_shebang()
+    scripts = by_shebang(tree)
     found = []
     for lang in langs:
         globs, lexer, _ = LANGUAGES[lang]
-        for path in tracked(globs) + scripts[lang]:
-            with open(path, encoding="utf-8-sig", errors="replace") as f:
-                src = f.read()
+        for path, src in sorted(tree.read(matching(tree.paths, globs) + scripts[lang]).items()):
             for line, text in lexer(src):
                 text = normalise(text)
                 if not pointer_only(text) and not any(d.search(text) for d in directives):
@@ -681,19 +719,17 @@ def scan_comments(langs, directives=()):
 
 def exempt(path, patterns):
     base = os.path.basename(path)
-    return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(base, p) for p in patterns)
+    return any(fnmatch.fnmatchcase(path, p) or fnmatch.fnmatchcase(base, p) for p in patterns)
 
 
-def scan_markdown(patterns):
+def scan_markdown(tree, patterns):
     found = []
-    for path in tracked(["*.md"]):
-        if exempt(path, patterns):
-            continue
-        with open(path, encoding="utf-8-sig", errors="replace") as f:
-            for n, raw in enumerate(f, 1):
-                text = normalise(raw)
-                if text:
-                    found.append((path, n, text))
+    paths = [p for p in matching(tree.paths, ["*.md"]) if not exempt(p, patterns)]
+    for path, src in sorted(tree.read(paths).items()):
+        for n, raw in enumerate(src.splitlines(), 1):
+            text = normalise(raw)
+            if text:
+                found.append((path, n, text))
     return found
 
 
@@ -708,67 +744,27 @@ def read_config():
                 continue
             key, sep, value = line.partition("=")
             if not sep:
-                sys.exit(f"{CONFIG}:{n}: expected `<check>.<setting> = <value>`")
+                sys.exit(f"{CONFIG}:{n}: expected `<setting> = <value>`")
             settings[key.strip()].append(value.strip())
     return settings
 
 
-def record_config(settings, given):
-    """Append the settings given as flags that the config does not hold yet."""
-    lines = [f"{key} = {v}\n" for key, values in given.items()
-             if values and not settings.get(key) for v in values]
-    if not lines:
-        return
-    fresh = not os.path.exists(CONFIG)
-    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    with open(CONFIG, "a", encoding="utf-8", newline="\n") as f:
-        f.write(CONFIG_HEADER if fresh else "")
-        f.writelines(lines)
-    print(f"recorded {len(lines)} settings in {CONFIG}")
+def new_items(found, before):
+    """The items in found that before does not account for.
 
-
-def parse_oklist(content):
-    entries = []
-    for raw in content.splitlines():
-        if not raw or raw.startswith("#"):
-            continue
-        path, _, text = raw.partition("\t")
-        entries.append((path, text))
-    return entries
-
-
-def read_oklist(path):
-    if not os.path.exists(path):
-        return None
-    with open(path, encoding="utf-8") as f:
-        return parse_oklist(f.read())
-
-
-def write_oklist(path, header, entries):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header)
-        for p, text in sorted(entries):
-            f.write(f"{p}\t{text}\n")
-
-
-def assign(found, oklist):
-    """Match current items to oklist entries by text.
-
-    Returns (kept, new): kept is the oklist --prune would write, new the items
-    no entry covers. Occurrences in a file the oklist already names for that
-    text are matched first, so a fresh item is the one reported.
+    Texts are counted across the whole tree, so a move to another file is not
+    new. Where a text did grow, the occurrences in files that already had it
+    are matched first, so a fresh one is the one reported.
     """
-    allowed = Counter(text for _, text in oklist)
+    allowed = Counter(text for _, _, text in before)
     listed_paths = defaultdict(Counter)
-    for path, text in oklist:
+    for path, _, text in before:
         listed_paths[text][path] += 1
     by_text = defaultdict(list)
     for item in found:
         by_text[item[2]].append(item)
-    kept, new = [], []
+    new = []
     for text, items in by_text.items():
-        budget = allowed[text]
         paths = listed_paths[text]
         first, rest = [], []
         for item in items:
@@ -777,100 +773,64 @@ def assign(found, oklist):
                 first.append(item)
             else:
                 rest.append(item)
-        for item in first + rest:
-            if budget > 0:
-                budget -= 1
-                kept.append((item[0], text))
-            else:
-                new.append(item)
-    return kept, sorted(new)
+        new += (first + rest)[allowed[text]:]
+    return sorted(new)
 
 
-def base_oklist(ref, path):
-    res = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True)
-    if res.returncode != 0:
-        return None
-    return parse_oklist(res.stdout.decode("utf-8"))
+def resolve_base(ref):
+    """The merge base of ref and HEAD, so changes that only ref made do not count.
+
+    In a shallow clone, or when HEAD is already the merge of a pull request
+    into ref, there is no older merge base to find, and ref itself is used.
+    """
+    try:
+        git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except subprocess.CalledProcessError:
+        sys.exit(f"--base {ref}: no such commit here; fetch it first")
+    try:
+        return git("merge-base", ref, "HEAD").decode().strip()
+    except subprocess.CalledProcessError:
+        return ref
 
 
-def header(noun, command, instead):
-    return (
-        f"# {noun.capitalize()} accepted by `ppf.py {command}`.\n"
-        f"# This list shrinks. Delete {noun}, then run\n"
-        f"#   ppf.py {command} --prune\n"
-        f"# Do not add lines: {instead}\n"
-        f"# Only a reviewer accepts growth (`ppf.py {command} --accept`, then --accept-growth in CI).\n"
-    )
+def default_base(settings):
+    configured = settings.get("base")
+    if configured:
+        return configured[-1]
+    try:
+        git("rev-parse", "--verify", "--quiet", "origin/HEAD^{commit}")
+        return "origin/HEAD"
+    except subprocess.CalledProcessError:
+        sys.exit("give --base <ref>, set `base = <ref>` in .ppf/config, or run"
+                 " `git remote set-head origin --auto`")
 
 
-def enforce(args, found, noun, instead, advice):
-    """The shrink-only oklist check. found holds (path, line, text) for every item."""
-    path, command = args.oklist, args.check
-    head = header(noun, command, instead)
-    if args.init:
-        if os.path.exists(path):
-            sys.exit(f"{path} exists; it only shrinks (--prune), it is never regenerated")
-        write_oklist(path, head, [(p, t) for p, _, t in found])
-        print(f"wrote {path}: {len(found)} {noun}")
+def enforce(args, settings, scan, noun, advice):
+    """Fail on items the working tree has that the base did not."""
+    found = scan(WorkTree())
+    if args.list:
+        for p, line, text in found:
+            print(f"{p}:{line}: {text[:160]}")
+        print(f"{len(found)} {noun}")
         return 0
 
-    oklist = read_oklist(path)
-    if oklist is None:
-        sys.exit(f"{path} is missing; run `ppf.py {command} --init` once to accept what exists")
-    kept, new = assign(found, oklist)
-
-    if args.prune:
-        write_oklist(path, head, kept)
-        print(f"{path}: {len(oklist)} -> {len(kept)} entries")
-        if new:
-            print(f"{len(new)} {noun} are not on the oklist and were not added; delete them")
+    ref = args.base or default_base(settings)
+    before = scan(Commit(resolve_base(ref)))
+    new = new_items(found, before)
+    if not new:
+        fewer = len(before) - len(found)
+        print(f"{noun} ok: {len(found)} found, none new over {ref}"
+              + (f", {fewer} fewer" if fewer > 0 else ""))
         return 0
-
     if args.accept:
-        write_oklist(path, head, kept + [(p, t) for p, _, t in new])
-        print(f"{path}: {len(oklist)} -> {len(kept) + len(new)} entries; added:")
+        print(f"{len(new)} new {noun} over {ref}, accepted by a reviewer:")
         for p, line, text in new:
             print(f"  {p}:{line}: {text[:160]}")
-        if new:
-            print("The pull request now needs a reviewer to accept this growth.")
         return 0
-
-    failed = False
-    if new:
-        failed = True
-        print(f"{len(new)} new or changed {noun}.\n{advice}\n")
-        for p, line, text in new:
-            print(f"  {p}:{line}: {text[:160]}")
-        print()
-
-    if sorted(kept) != sorted(oklist):
-        failed = True
-        gone = sum((Counter(t for _, t in oklist) - Counter(t for _, t in kept)).values())
-        why = f"{gone} listed {noun} are gone" if gone else f"{noun} moved to another file"
-        print(f"{path} is out of date ({why}). Run:\n  ppf.py {command} --prune\n")
-
-    if args.base:
-        before = base_oklist(args.base, path)
-        if before is None:
-            print(f"note: {args.base} has no {path}; skipping the grow check")
-        else:
-            grown = Counter(t for _, t in oklist) - Counter(t for _, t in before)
-            if grown and args.accept_growth:
-                print(f"{path} gained {sum(grown.values())} entries over {args.base},"
-                      " accepted by a reviewer:")
-            elif grown:
-                failed = True
-                print(f"{path} gained {sum(grown.values())} entries over {args.base}."
-                      " Only a reviewer accepts growth (--accept-growth):")
-            for text in sorted(grown):
-                print(f"  + {text[:160]}")
-            if grown:
-                print()
-
-    if failed:
-        return 1
-    print(f"{noun} ok: {len(found)} on the oklist, none new")
-    return 0
+    print(f"{len(new)} new or changed {noun} over {ref}.\n{advice}\n")
+    for p, line, text in new:
+        print(f"  {p}:{line}: {text[:160]}")
+    return 1
 
 
 POINTER_CASES = [
@@ -913,25 +873,22 @@ def parser():
     ap.add_argument("--version", action="version", version=f"ppf {VERSION}")
     sub = ap.add_subparsers(dest="check", required=True)
 
-    def check(name, oklist, help):
+    def check(name, help):
         p = sub.add_parser(name, help=help)
-        p.add_argument("--base", help="git ref whose oklist this one may not grow past")
-        p.add_argument("--oklist", default=oklist, help=f"default: {oklist}")
-        p.add_argument("--accept-growth", action="store_true",
-                       help="with --base: let the oklist grow, listing what a reviewer accepted")
+        p.add_argument("--base", help="git ref to compare with; its merge base with HEAD is used"
+                                      " (default: `base` in .ppf/config, else origin/HEAD)")
         mode = p.add_mutually_exclusive_group()
-        mode.add_argument("--prune", action="store_true", help="drop entries that are gone")
         mode.add_argument("--accept", action="store_true",
-                          help="prune, and add the new items; a reviewer must accept the growth")
-        mode.add_argument("--init", action="store_true", help="write the oklist from scratch, once")
+                          help="pass, listing the new items as accepted; for CI, on a reviewer's signal")
+        mode.add_argument("--list", action="store_true", help="print every item found, and how many")
         return p
 
-    c = check("comments", ".ppf/comments.oklist", "fail on new or changed comments")
+    c = check("comments", "fail on new or changed comments")
     c.add_argument("--lang", action="append", choices=sorted(LANGUAGES),
                    help="language to check, repeatable (default: all of them)")
     c.add_argument("--directive", action="append", default=[], metavar="REGEX",
                    help="a comment this matches is input to a tool, not prose; repeatable")
-    m = check("markdown", ".ppf/markdown.oklist", "fail on new or changed Markdown lines")
+    m = check("markdown", "fail on new or changed Markdown lines")
     m.add_argument("--exempt", action="append", metavar="GLOB",
                    help=f"path or file-name glob to skip, repeatable (default: {' '.join(MARKDOWN_EXEMPT)})")
     sub.add_parser("rules", help="print the rules for agents working in this repository")
@@ -949,21 +906,16 @@ def main(argv=None):
     os.chdir(git_root())
     settings = read_config()
     if args.check == "comments":
-        given = {"comments.lang": args.lang or [], "comments.directive": args.directive}
         langs = args.lang or settings["comments.lang"] or sorted(LANGUAGES)
         unknown = sorted(set(langs) - set(LANGUAGES))
         if unknown:
             sys.exit(f"{CONFIG}: unknown comments.lang {', '.join(unknown)}; known: {', '.join(sorted(LANGUAGES))}")
         directives = args.directive or settings["comments.directive"]
-        if args.init:
-            record_config(settings, given)
-        return enforce(args, scan_comments(langs, directives), "comments",
-                       "say it in names, types, tests, git or the tracker instead.", COMMENTS_ADVICE)
-    if args.init:
-        record_config(settings, {"markdown.exempt": args.exempt or []})
+        return enforce(args, settings, lambda tree: scan_comments(tree, langs, directives),
+                       "comments", COMMENTS_ADVICE)
     exempts = args.exempt or settings["markdown.exempt"] or MARKDOWN_EXEMPT
-    return enforce(args, scan_markdown(exempts), "Markdown lines",
-                   "put what is into the code, what will be into the tracker.", MARKDOWN_ADVICE)
+    return enforce(args, settings, lambda tree: scan_markdown(tree, exempts),
+                   "Markdown lines", MARKDOWN_ADVICE)
 
 
 if __name__ == "__main__":
