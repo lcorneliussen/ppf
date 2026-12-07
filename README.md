@@ -24,6 +24,10 @@ python3 ppf.py markdown --base origin/main
 python3 ppf.py --help
 ```
 
+Settings live in `.ppf/config` (`comments.directive`, `comments.lang`,
+`markdown.exempt`), written by `--init` from its flags and read on every run, so
+CI and local runs call ppf the same way, without flags.
+
 One file, Python 3.10+, no dependencies. Pin a release: updating is a
 deliberate change to the version in your CI, never a surprise.
 Comments: C#, Go, JavaScript, TypeScript and Python; `--lang` narrows the

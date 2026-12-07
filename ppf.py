@@ -411,6 +411,14 @@ Delete these lines. Instead:
 
 MARKDOWN_EXEMPT = ["AGENTS.md", "CLAUDE.md", ".claude/*"]
 
+CONFIG = ".ppf/config"
+CONFIG_HEADER = """\
+# ppf settings, read on every run so CI and local runs agree.
+# One `<check>.<setting> = <value>` per line; repeat a setting for more values.
+#   comments.lang, comments.directive, markdown.exempt
+# A flag on the command line replaces that setting for one run.
+"""
+
 
 def normalise(text):
     return WS.sub(" ", text).strip()
@@ -469,6 +477,36 @@ def scan_markdown(patterns):
                 if text:
                     found.append((path, n, text))
     return found
+
+
+def read_config():
+    settings = defaultdict(list)
+    if not os.path.exists(CONFIG):
+        return settings
+    with open(CONFIG, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                sys.exit(f"{CONFIG}:{n}: expected `<check>.<setting> = <value>`")
+            settings[key.strip()].append(value.strip())
+    return settings
+
+
+def record_config(settings, given):
+    """Append the settings given as flags that the config does not hold yet."""
+    lines = [f"{key} = {v}\n" for key, values in given.items()
+             if values and not settings.get(key) for v in values]
+    if not lines:
+        return
+    fresh = not os.path.exists(CONFIG)
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "a", encoding="utf-8", newline="\n") as f:
+        f.write(CONFIG_HEADER if fresh else "")
+        f.writelines(lines)
+    print(f"recorded {len(lines)} settings in {CONFIG}")
 
 
 def parse_oklist(content):
@@ -687,10 +725,22 @@ def main(argv=None):
     if args.check == "self-test":
         return self_test()
     os.chdir(git_root())
+    settings = read_config()
     if args.check == "comments":
-        return enforce(args, scan_comments(args.lang or sorted(LANGUAGES), args.directive), "comments",
+        given = {"comments.lang": args.lang or [], "comments.directive": args.directive}
+        langs = args.lang or settings["comments.lang"] or sorted(LANGUAGES)
+        unknown = sorted(set(langs) - set(LANGUAGES))
+        if unknown:
+            sys.exit(f"{CONFIG}: unknown comments.lang {', '.join(unknown)}; known: {', '.join(sorted(LANGUAGES))}")
+        directives = args.directive or settings["comments.directive"]
+        if args.init:
+            record_config(settings, given)
+        return enforce(args, scan_comments(langs, directives), "comments",
                        "say it in names, types, tests, git or the tracker instead.", COMMENTS_ADVICE)
-    return enforce(args, scan_markdown(args.exempt or MARKDOWN_EXEMPT), "Markdown lines",
+    if args.init:
+        record_config(settings, {"markdown.exempt": args.exempt or []})
+    exempts = args.exempt or settings["markdown.exempt"] or MARKDOWN_EXEMPT
+    return enforce(args, scan_markdown(exempts), "Markdown lines",
                    "put what is into the code, what will be into the tracker.", MARKDOWN_ADVICE)
 
 
