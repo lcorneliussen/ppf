@@ -11,7 +11,7 @@ comment or Markdown line the base did not have. Existing ones may stay, and
 deleting them is always free; adding or rewording one needs a reviewer.
 
   ppf.py comments [--base <ref>]     fail on new or changed comments
-                                     (C#, Go, JS/TS, Python, shell, YAML, Dockerfile,
+                                     (C#, Go, JS/TS, Python, Ruby, shell, YAML, Dockerfile,
                                       Terraform, Bicep)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --accept            pass anyway; CI sets it on a reviewer's signal
