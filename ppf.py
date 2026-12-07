@@ -10,10 +10,13 @@ true. ppf accepts the ones that exist today on a shrink-only oklist and fails
 on every new or changed one.
 
   ppf.py comments [--base <ref>]     fail on new or changed comments
-                                     (C#, Go, JavaScript, TypeScript, Python)
+                                     (C#, Go, JS/TS, Python, shell, YAML, Dockerfile,
+                                      Terraform, Bicep)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --init              accept what exists, once
   ppf.py <check> --prune             after deleting, moving or renaming
+  ppf.py <check> --accept            add new items; growth needs a reviewer
+  ppf.py rules                       the rules for agents, to point at from AGENTS.md
   ppf.py self-test
 """
 import argparse
@@ -27,7 +30,7 @@ from collections import Counter, defaultdict
 
 STRING_START = re.compile(r'(\$*)(@?)(\$*)("+)')
 WS = re.compile(r"\s+")
-KEEP = "keep:"
+POINTER = re.compile(r"(https?://\S+|[\w.-]+/[\w.-]+#\d+|#\d+|RFC ?\d+|CVE-\d{4}-\d+)$", re.I)
 VERSION = "dev"
 
 
@@ -184,6 +187,9 @@ def c_like(spec):
       strings    (open, close, escapes, multiline, hole) per literal, where hole
                  opens code inside the literal that a matching } closes
       regex      True where a / in operand position starts a regex literal
+      word_start characters after which a line comment opener counts (shell:
+                 `$#` and `a#b` are not comments); any position when absent
+      heredoc    True where <<WORD starts a literal that ends at a WORD line
       directive  regex for comments that are instructions to a tool, not prose
       generated  regex that marks a whole file as generated
     """
@@ -209,7 +215,7 @@ REGEX_AFTER_WORD = {"return", "typeof", "case", "do", "else", "in", "of", "new",
 def c_like_scan(src, spec, strings):
     n = len(src)
     i, prev, word = 0, "", ""
-    holes = []
+    holes, heredocs = [], []
 
     def literal(j, s):
         nonlocal prev, word
@@ -221,9 +227,20 @@ def c_like_scan(src, spec, strings):
 
     while i < n:
         c = src[i]
+        if c == "\n" and heredocs:
+            i = heredoc_end(src, i + 1, heredocs)
+            heredocs = []
+            continue
         if c.isspace():
             i += 1
             continue
+        if spec.get("heredoc") and src.startswith("<<", i) and not src.startswith("<<<", i):
+            m = HEREDOC.match(src, i)
+            if m:
+                heredocs.append(m.group(2))
+                i = m.end()
+                prev, word = '"', ""
+                continue
         if holes and c == "{":
             holes[-1][1] += 1
         elif holes and c == "}":
@@ -255,9 +272,25 @@ def c_like_scan(src, spec, strings):
         i += 1
 
 
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+
+
+def heredoc_end(src, i, words):
+    """Skip the bodies of the heredocs opened on the line before i, in order."""
+    for word in words:
+        while i < len(src):
+            j = src.find("\n", i)
+            j = len(src) if j < 0 else j
+            line, i = src[i:j], j + 1
+            if line.strip() == word:
+                break
+    return min(i, len(src))
+
+
 def comment_end(src, i, spec):
+    starts = spec.get("word_start")
     for opener in spec.get("line", ()):
-        if src.startswith(opener, i):
+        if src.startswith(opener, i) and (starts is None or i == 0 or src[i - 1] in starts):
             j = src.find("\n", i)
             return len(src) if j < 0 else j
     for opener, closer in spec.get("block", ()):
@@ -372,13 +405,152 @@ JAVASCRIPT_CASES = [
     ('// @ts-ignore\n/* eslint-disable */\nx(/*#__PURE__*/ y()); // x', ["// x"]),
 ]
 
+def line_lexer(scan, directive=None):
+    def lex(src):
+        for line, text in scan(src):
+            if not (directive and directive.match(text)):
+                yield line, text
+    return lex
+
+
+YAML_BLOCK = re.compile(r"(?:^|[:-])\s+[|>][0-9+-]*$|^[|>][0-9+-]*$")
+
+
+def yaml_scan(src):
+    block = None
+    for n, line in enumerate(src.split("\n"), 1):
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None:
+            if not line.strip() or indent > block:
+                continue
+            block = None
+        code, at = yaml_split(line)
+        if at is not None:
+            yield n, line[at:].rstrip()
+        if YAML_BLOCK.search(code.strip()):
+            prefix = re.match(r"\s*(?:-\s+)*", code).group(0)
+            keyed = ":" in code[len(prefix):]
+            block = len(prefix) if keyed or len(prefix) == indent else len(prefix) - 2
+
+
+def yaml_split(line):
+    """(code, index of the comment or None): # after a space, outside quotes."""
+    quote, last, j = None, "", 0
+    while j < len(line):
+        c = line[j]
+        if quote == "'":
+            if c == "'":
+                if line.startswith("''", j):
+                    j += 1
+                else:
+                    quote = None
+        elif quote == '"':
+            if c == "\\":
+                j += 1
+            elif c == '"':
+                quote = None
+        elif c in "'\"" and last in ("", ":", "-", "[", "{", ",", "?"):
+            quote = c
+        elif c == "#" and (j == 0 or line[j - 1] in " \t"):
+            return line[:j], j
+        if not quote and not c.isspace():
+            last = c
+        j += 1
+    return line, None
+
+
+def dockerfile_scan(src):
+    for n, line in enumerate(src.split("\n"), 1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            yield n, stripped
+
+
+SHELL = {
+    "line": ("#",),
+    "word_start": " \t\n;|&()",
+    "strings": (("'", "'", False, True, None), ('"', '"', True, True, None)),
+    "heredoc": True,
+    "directive": re.compile(r"#!|#\s*shellcheck\s"),
+}
+
+SHELL_CASES = [
+    ('echo a # x', ["# x"]),
+    ('echo $# ${#a} a#b "c # d" \'e # f\' # x', ["# x"]),
+    ('#!/bin/sh\n# shellcheck disable=SC2086\nf() { :; } # x', ["# x"]),
+    ('cat <<EOF > a # x\n# not a comment\nEOF\necho b # y', ["# x", "# y"]),
+    ("cat <<-'END'\n\t# no\n\tEND\n# z", ["# z"]),
+    ('a=1;# x\nb=$((1<<2)) # y', ["# x", "# y"]),
+    ('KEY=value # x\n# y\nURL="a#b"', ["# x", "# y"]),
+]
+
+YAML_DIRECTIVE = re.compile(r"#cloud-config$|#\s*(yamllint|yaml-language-server:|\$schema)")
+
+YAML_CASES = [
+    ('a: b # x', ["# x"]),
+    ('a: b#c\nd: "e # f" # x\ng: \'h # i\' # y', ["# x", "# y"]),
+    ("a: 'it''s # no' # x", ["# x"]),
+    ('# yamllint disable\na: 1', []),
+    ('#cloud-config\nname: a (b, #1) # x', ["#1) # x"]),
+    ("run: |\n  # shell, block text\n  echo # no\nb: 1 # x", ["# x"]),
+    ("- run: >-\n    # no\n  name: x # y\n# z", ["# y", "# z"]),
+    ("a: don't # x", ["# x"]),
+    ("- |\n  # no\n- b # x", ["# x"]),
+]
+
+DOCKERFILE_DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)=")
+
+DOCKERFILE_CASES = [
+    ('# syntax=docker/dockerfile:1\nFROM a\n# x\nRUN echo "#no" # stays shell text', ["# x"]),
+    ('  # y\nENV A=b#c', ["# y"]),
+]
+
+TERRAFORM = {
+    "line": ("#", "//"),
+    "block": (("/*", "*/"),),
+    "strings": (('"', '"', True, False, "${"),),
+    "heredoc": True,
+    "directive": re.compile(r"(#|//)\s*(tflint-ignore|checkov:skip|trivy:ignore|tfsec:ignore)"),
+}
+
+TERRAFORM_CASES = [
+    ('a = "b # c" # x\n// y\n/* z */', ["# x", "// y", "/* z */"]),
+    ('a = "${b} // no" # x', ["# x"]),
+    ('a = <<-EOT\n  # no\n  EOT\n# x', ["# x"]),
+    ('# tflint-ignore: rule\na = 1', []),
+]
+
+BICEP = {
+    "line": ("//",),
+    "block": (("/*", "*/"),),
+    "strings": (("\'\'\'", "\'\'\'", False, True, None), ("'", "'", True, False, "${")),
+}
+
+BICEP_CASES = [
+    ("var a = 'b // c' // x", ["// x"]),
+    ("var a = '${b /* h */}' // x", ["/* h */", "// x"]),
+    ("var a = \'\'\'\n// no\n\'\'\' // x\n#disable-next-line r", ["// x"]),
+]
+
 LANGUAGES = {
+    "bicep": (["*.bicep", "*.bicepparam"], c_like(BICEP), BICEP_CASES),
     "csharp": (["*.cs"], csharp_comments, CSHARP_CASES),
+    "dockerfile": (["*Dockerfile", "*Dockerfile.*", "*.dockerfile"],
+                   line_lexer(dockerfile_scan, DOCKERFILE_DIRECTIVE), DOCKERFILE_CASES),
     "go": (["*.go"], c_like(GO), GO_CASES),
     "javascript": (["*.js", "*.mjs", "*.cjs", "*.jsx"], c_like(JAVASCRIPT), JAVASCRIPT_CASES),
     "python": (["*.py", "*.pyi"], c_like(PYTHON), PYTHON_CASES),
+    "shell": (["*.sh", "*.bash", "*.zsh", "*.env", "*.env.*"], c_like(SHELL), SHELL_CASES),
+    "terraform": (["*.tf", "*.tfvars", "*.hcl"], c_like(TERRAFORM), TERRAFORM_CASES),
     "typescript": (["*.ts", "*.mts", "*.cts", "*.tsx"], c_like(JAVASCRIPT), []),
+    "yaml": (["*.yml", "*.yaml"], line_lexer(yaml_scan, YAML_DIRECTIVE), YAML_CASES),
 }
+
+SHEBANGS = [
+    (re.compile(r"#!.*\b(ba|z|da|k)?sh\b"), "shell"),
+    (re.compile(r"#!.*\bpython"), "python"),
+    (re.compile(r"#!.*\bnode\b"), "javascript"),
+]
 
 COMMENTS_ADVICE = """\
 Why: a comment is a second copy of what the code says, and nothing keeps the
@@ -391,9 +563,10 @@ Delete these. Say it where it cannot drift:
   why it changed           -> the commit message and PR text
   what is still to do      -> an issue in the tracker
 
-The one exception is a comment starting `keep: <reason>` (`// keep: ...`,
-`# keep: ...`). Whether it stays is a reviewer's call; agents do not write one
-unless asked."""
+A fact the code cannot express, such as a platform or upstream quirk: link to
+its owner instead. A comment that is only a link (URL, issue, RFC or CVE id)
+passes. If a comment has to stay anyway, `--accept` adds it to the oklist and
+the pull request needs a reviewer to accept that growth; agents never do."""
 
 MARKDOWN_ADVICE = """\
 Why: Markdown beside the code is a second copy of it, and nothing keeps the
@@ -408,6 +581,45 @@ Delete these lines. Instead:
   rules for agents         -> AGENTS.md, as a rule or a pointer, never a description"""
 
 MARKDOWN_EXEMPT = ["AGENTS.md", "CLAUDE.md", ".claude/*"]
+
+RULES = """\
+ppf rules: one owner per fact. Every other copy is generated from it, points at
+it, or is deleted.
+
+Which source wins, highest first:
+  1. running code and its tests
+  2. contracts generated from the code (schemas, --help, references)
+  3. git history (why it changed) and the tracker (what is still to do)
+  4. comments, READMEs and docs
+Prose never overrides code. Where they disagree, the code is right and the
+prose is stale.
+
+When you meet a copy or a contradiction:
+  - Check it against the code. Fix the owner, delete the copy, then run
+    `ppf.py <check> --prune`.
+  - Never add a caveat explaining stale prose. Never edit only the copy.
+  - State each agent rule once; replace a repeat with a pointer to it.
+
+Where new knowledge goes:
+  what the code does       -> names and types
+  what it must keep doing  -> a test whose name says it
+  why it changed           -> the commit message and PR text
+  what is still to do      -> an issue in the tracker
+  a fact the code cannot express (a platform or upstream quirk)
+                           -> a comment that is only a link to its owner
+
+Never write a new comment or Markdown line to explain code. If one has to stay
+anyway, say so in the PR: `ppf.py <check> --accept` adds it, and only a
+reviewer accepts that growth. Agents do not accept it themselves.
+"""
+
+CONFIG = ".ppf/config"
+CONFIG_HEADER = """\
+# ppf settings, read on every run so CI and local runs agree.
+# One `<check>.<setting> = <value>` per line; repeat a setting for more values.
+#   comments.lang, comments.directive, markdown.exempt
+# A flag on the command line replaces that setting for one run.
+"""
 
 
 def normalise(text):
@@ -425,22 +637,44 @@ def tracked(globs):
     return sorted(p for p in out.split("\0") if p and os.path.isfile(p))
 
 
-def keep_marked(text):
-    body = text.lstrip("/*!# ")
-    return body.startswith(KEEP) and body[len(KEEP):].strip() != ""
+def comment_body(text):
+    body = re.sub(r"^[/#*!]+", "", text)
+    body = re.sub(r"\*+/$", "", body)
+    return re.sub(r"(^|\s)\*(?=\s|$)", " ", body).strip()
+
+
+def pointer_only(text):
+    words = [w.strip(",;()<>") for w in re.sub(r"\bRFC (\d)", r"RFC\1", comment_body(text), flags=re.I).split()]
+    return bool(words) and all(POINTER.match(w) for w in words if w)
+
+
+def by_shebang():
+    """Extensionless tracked scripts, keyed by the language their #! line names."""
+    found = defaultdict(list)
+    for path in tracked([]):
+        if "." in os.path.basename(path):
+            continue
+        with open(path, "rb") as f:
+            first = f.readline(200).decode("utf-8", "replace")
+        for pattern, lang in SHEBANGS:
+            if pattern.match(first):
+                found[lang].append(path)
+                break
+    return found
 
 
 def scan_comments(langs, directives=()):
     directives = [re.compile(d) for d in directives]
+    scripts = by_shebang()
     found = []
     for lang in langs:
         globs, lexer, _ = LANGUAGES[lang]
-        for path in tracked(globs):
+        for path in tracked(globs) + scripts[lang]:
             with open(path, encoding="utf-8-sig", errors="replace") as f:
                 src = f.read()
             for line, text in lexer(src):
                 text = normalise(text)
-                if not keep_marked(text) and not any(d.search(text) for d in directives):
+                if not pointer_only(text) and not any(d.search(text) for d in directives):
                     found.append((path, line, text))
     return found
 
@@ -461,6 +695,36 @@ def scan_markdown(patterns):
                 if text:
                     found.append((path, n, text))
     return found
+
+
+def read_config():
+    settings = defaultdict(list)
+    if not os.path.exists(CONFIG):
+        return settings
+    with open(CONFIG, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                sys.exit(f"{CONFIG}:{n}: expected `<check>.<setting> = <value>`")
+            settings[key.strip()].append(value.strip())
+    return settings
+
+
+def record_config(settings, given):
+    """Append the settings given as flags that the config does not hold yet."""
+    lines = [f"{key} = {v}\n" for key, values in given.items()
+             if values and not settings.get(key) for v in values]
+    if not lines:
+        return
+    fresh = not os.path.exists(CONFIG)
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "a", encoding="utf-8", newline="\n") as f:
+        f.write(CONFIG_HEADER if fresh else "")
+        f.writelines(lines)
+    print(f"recorded {len(lines)} settings in {CONFIG}")
 
 
 def parse_oklist(content):
@@ -531,10 +795,11 @@ def base_oklist(ref, path):
 
 def header(noun, command, instead):
     return (
-        f"# Existing {noun} accepted by `ppf.py {command}`.\n"
-        f"# This list only shrinks. Delete {noun}, then run\n"
+        f"# {noun.capitalize()} accepted by `ppf.py {command}`.\n"
+        f"# This list shrinks. Delete {noun}, then run\n"
         f"#   ppf.py {command} --prune\n"
-        f"# Never add lines: {instead}\n"
+        f"# Do not add lines: {instead}\n"
+        f"# Only a reviewer accepts growth (`ppf.py {command} --accept`, then --accept-growth in CI).\n"
     )
 
 
@@ -561,6 +826,15 @@ def enforce(args, found, noun, instead, advice):
             print(f"{len(new)} {noun} are not on the oklist and were not added; delete them")
         return 0
 
+    if args.accept:
+        write_oklist(path, head, kept + [(p, t) for p, _, t in new])
+        print(f"{path}: {len(oklist)} -> {len(kept) + len(new)} entries; added:")
+        for p, line, text in new:
+            print(f"  {p}:{line}: {text[:160]}")
+        if new:
+            print("The pull request now needs a reviewer to accept this growth.")
+        return 0
+
     failed = False
     if new:
         failed = True
@@ -581,12 +855,16 @@ def enforce(args, found, noun, instead, advice):
             print(f"note: {args.base} has no {path}; skipping the grow check")
         else:
             grown = Counter(t for _, t in oklist) - Counter(t for _, t in before)
-            if grown:
+            if grown and args.accept_growth:
+                print(f"{path} gained {sum(grown.values())} entries over {args.base},"
+                      " accepted by a reviewer:")
+            elif grown:
                 failed = True
                 print(f"{path} gained {sum(grown.values())} entries over {args.base}."
-                      " The list only shrinks:")
-                for text in sorted(grown):
-                    print(f"  + {text[:160]}")
+                      " Only a reviewer accepts growth (--accept-growth):")
+            for text in sorted(grown):
+                print(f"  + {text[:160]}")
+            if grown:
                 print()
 
     if failed:
@@ -595,8 +873,27 @@ def enforce(args, found, noun, instead, advice):
     return 0
 
 
+POINTER_CASES = [
+    ("// https://github.com/a/b/issues/1", True),
+    ("# https://example.com/x, https://example.com/y", True),
+    ("/* RFC 9110 */", True),
+    ("// CVE-2024-1234", True),
+    ("// owner/repo#12", True),
+    ("/**\n * https://example.com/doc\n */", True),
+    ("// see https://example.com", False),
+    ("// macOS volumes ignore case: https://example.com", False),
+    ("// #12 is why", False),
+    ("//", False),
+]
+
+
 def self_test():
     failed = total = 0
+    for text, want in POINTER_CASES:
+        total += 1
+        if pointer_only(normalise(text)) != want:
+            failed += 1
+            print(f"FAIL pointer {text!r}: want {want}")
     for lang, (_, lexer, cases) in LANGUAGES.items():
         for src, want in cases:
             total += 1
@@ -606,7 +903,7 @@ def self_test():
                 print(f"FAIL {lang} {src!r}\n  want {want}\n  got  {got}")
     if failed:
         return 1
-    print(f"lexer ok: {total} cases")
+    print(f"self-test ok: {total} cases")
     return 0
 
 
@@ -620,8 +917,12 @@ def parser():
         p = sub.add_parser(name, help=help)
         p.add_argument("--base", help="git ref whose oklist this one may not grow past")
         p.add_argument("--oklist", default=oklist, help=f"default: {oklist}")
+        p.add_argument("--accept-growth", action="store_true",
+                       help="with --base: let the oklist grow, listing what a reviewer accepted")
         mode = p.add_mutually_exclusive_group()
         mode.add_argument("--prune", action="store_true", help="drop entries that are gone")
+        mode.add_argument("--accept", action="store_true",
+                          help="prune, and add the new items; a reviewer must accept the growth")
         mode.add_argument("--init", action="store_true", help="write the oklist from scratch, once")
         return p
 
@@ -633,6 +934,7 @@ def parser():
     m = check("markdown", ".ppf/markdown.oklist", "fail on new or changed Markdown lines")
     m.add_argument("--exempt", action="append", metavar="GLOB",
                    help=f"path or file-name glob to skip, repeatable (default: {' '.join(MARKDOWN_EXEMPT)})")
+    sub.add_parser("rules", help="print the rules for agents working in this repository")
     sub.add_parser("self-test", help="run the lexer cases")
     return ap
 
@@ -641,11 +943,26 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if args.check == "self-test":
         return self_test()
+    if args.check == "rules":
+        print(RULES, end="")
+        return 0
     os.chdir(git_root())
+    settings = read_config()
     if args.check == "comments":
-        return enforce(args, scan_comments(args.lang or sorted(LANGUAGES), args.directive), "comments",
-                       "a new comment needs `keep: <reason>` instead.", COMMENTS_ADVICE)
-    return enforce(args, scan_markdown(args.exempt or MARKDOWN_EXEMPT), "Markdown lines",
+        given = {"comments.lang": args.lang or [], "comments.directive": args.directive}
+        langs = args.lang or settings["comments.lang"] or sorted(LANGUAGES)
+        unknown = sorted(set(langs) - set(LANGUAGES))
+        if unknown:
+            sys.exit(f"{CONFIG}: unknown comments.lang {', '.join(unknown)}; known: {', '.join(sorted(LANGUAGES))}")
+        directives = args.directive or settings["comments.directive"]
+        if args.init:
+            record_config(settings, given)
+        return enforce(args, scan_comments(langs, directives), "comments",
+                       "say it in names, types, tests, git or the tracker instead.", COMMENTS_ADVICE)
+    if args.init:
+        record_config(settings, {"markdown.exempt": args.exempt or []})
+    exempts = args.exempt or settings["markdown.exempt"] or MARKDOWN_EXEMPT
+    return enforce(args, scan_markdown(exempts), "Markdown lines",
                    "put what is into the code, what will be into the tracker.", MARKDOWN_ADVICE)
 
 
