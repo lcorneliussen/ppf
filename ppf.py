@@ -11,7 +11,7 @@ comment or Markdown line the base did not have. Existing ones may stay, and
 deleting them is always free; adding or rewording one needs a reviewer.
 
   ppf.py comments [--base <ref>]     fail on new or changed comments
-                                     (C#, Go, JS/TS, Python, shell, YAML, Dockerfile,
+                                     (C#, Go, JS/TS, Python, Ruby, shell, YAML, Dockerfile,
                                       Terraform, Bicep)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --accept            pass anyway; CI sets it on a reviewer's signal
@@ -189,7 +189,8 @@ def c_like(spec):
       regex      True where a / in operand position starts a regex literal
       word_start characters after which a line comment opener counts (shell:
                  `$#` and `a#b` are not comments); any position when absent
-      heredoc    True where <<WORD starts a literal that ends at a WORD line
+      heredoc    True where <<WORD starts a literal that ends at a WORD line, or
+                 the pattern that opens one (WORD in its group 2)
       directive  regex for comments that are instructions to a tool, not prose
       generated  regex that marks a whole file as generated
     """
@@ -235,7 +236,7 @@ def c_like_scan(src, spec, strings):
             i += 1
             continue
         if spec.get("heredoc") and src.startswith("<<", i) and not src.startswith("<<<", i):
-            m = HEREDOC.match(src, i)
+            m = (spec["heredoc"] if spec["heredoc"] is not True else HEREDOC).match(src, i)
             if m:
                 heredocs.append(m.group(2))
                 i = m.end()
@@ -377,6 +378,37 @@ PYTHON_CASES = [
     ('s = f"{a}#"  # x', ["# x"]),
     ('#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\nimport a  # noqa', []),
     ('a = b  # type: int', []),
+]
+
+PERCENT_PAIRS = (("{", "}"), ("[", "]"), ("(", ")"), ("<", ">"), ("|", "|"), ("!", "!"))
+
+RUBY = {
+    "line": ("#",),
+    "block": (("=begin", "\n=end"),),
+    "strings": tuple((f"%{k}{o}", c, True, True, "#{" if k in "QWIr" or k == "" else None)
+                     for k in ("", "q", "Q", "w", "W", "i", "I", "r", "s") for o, c in PERCENT_PAIRS)
+               + (('"', '"', True, True, "#{"), ("`", "`", True, True, "#{"),
+                  ("'", "'", True, True, None)),
+    "regex": True,
+    "heredoc": re.compile(r"<<[~-]?(['\"`]?)([A-Z_][A-Z0-9_]*)\1"),
+    "directive": re.compile(r"#!|#\s*(-\*-|frozen_string_literal:|encoding:|coding:|warn_indent:"
+                            r"|shareable_constant_value:|typed:|rubocop:|standard:|steep:|:nodoc:)"),
+}
+
+RUBY_CASES = [
+    ('a = 1 # x', ["# x"]),
+    ('s = "a # b #{c # h\n} d" # x', ["# h", "# x"]),
+    ("s = 'a # b' # x", ["# x"]),
+    ('s = "#{h["k"]}#" # x', ["# x"]),
+    ('r = %r{a#b} # x\nw = %w[a #b] # y', ["# x", "# y"]),
+    ('q = %q(a # (b) c) # x', ["# x"]),
+    ('r = /a#b/ # x', ["# x"]),
+    ('q = a / b # x', ["# x"]),
+    ('sql = <<~SQL # x\n  # no\n  SQL\nb = 1 # y', ["# x", "# y"]),
+    ('list << ITEM # x\n# y', ["# x", "# y"]),
+    ('=begin\nno # no\n=end\na = 1 # x', ["=begin\nno # no\n=end", "# x"]),
+    ('#!/usr/bin/env ruby\n# frozen_string_literal: true\n# -*- coding: utf-8 -*-\nx # rubocop:disable Foo', []),
+    ('# typed: strict\nx # standard:disable Bar\ndef a; end # :nodoc:\n# z', ["# z"]),
 ]
 
 JAVASCRIPT = {
@@ -540,6 +572,8 @@ LANGUAGES = {
     "go": (["*.go"], c_like(GO), GO_CASES),
     "javascript": (["*.js", "*.mjs", "*.cjs", "*.jsx"], c_like(JAVASCRIPT), JAVASCRIPT_CASES),
     "python": (["*.py", "*.pyi"], c_like(PYTHON), PYTHON_CASES),
+    "ruby": (["*.rb", "*.rake", "*.gemspec", "*.ru", "*.jbuilder", "*.builder",
+              "Gemfile", "*/Gemfile", "Rakefile", "*/Rakefile"], c_like(RUBY), RUBY_CASES),
     "shell": (["*.sh", "*.bash", "*.zsh", "*.env", "*.env.*"], c_like(SHELL), SHELL_CASES),
     "terraform": (["*.tf", "*.tfvars", "*.hcl"], c_like(TERRAFORM), TERRAFORM_CASES),
     "typescript": (["*.ts", "*.mts", "*.cts", "*.tsx"], c_like(JAVASCRIPT), []),
@@ -549,6 +583,7 @@ LANGUAGES = {
 SHEBANGS = [
     (re.compile(r"#!.*\b(ba|z|da|k)?sh\b"), "shell"),
     (re.compile(r"#!.*\bpython"), "python"),
+    (re.compile(r"#!.*\bruby\b"), "ruby"),
     (re.compile(r"#!.*\bnode\b"), "javascript"),
 ]
 
