@@ -37,5 +37,6 @@ CI and local runs call ppf the same way, without flags.
 
 One file, Python 3.10+, no dependencies. Pin a release: updating is a
 deliberate change to the version in your CI, never a surprise.
-Comments: C#, Go, JavaScript, TypeScript and Python; `--lang` narrows the
-check, by default it covers all of them. Markdown: any repository.
+Comments: C#, Go, JavaScript, TypeScript, Python, shell (and `.env`), YAML,
+Dockerfile, Terraform and Bicep; extensionless scripts by their `#!` line.
+`comments.lang` narrows the check, by default it covers all of them. Markdown: any repository.

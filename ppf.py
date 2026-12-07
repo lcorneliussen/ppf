@@ -10,7 +10,8 @@ true. ppf accepts the ones that exist today on a shrink-only oklist and fails
 on every new or changed one.
 
   ppf.py comments [--base <ref>]     fail on new or changed comments
-                                     (C#, Go, JavaScript, TypeScript, Python)
+                                     (C#, Go, JS/TS, Python, shell, YAML, Dockerfile,
+                                      Terraform, Bicep)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --init              accept what exists, once
   ppf.py <check> --prune             after deleting, moving or renaming
@@ -186,6 +187,9 @@ def c_like(spec):
       strings    (open, close, escapes, multiline, hole) per literal, where hole
                  opens code inside the literal that a matching } closes
       regex      True where a / in operand position starts a regex literal
+      word_start characters after which a line comment opener counts (shell:
+                 `$#` and `a#b` are not comments); any position when absent
+      heredoc    True where <<WORD starts a literal that ends at a WORD line
       directive  regex for comments that are instructions to a tool, not prose
       generated  regex that marks a whole file as generated
     """
@@ -211,7 +215,7 @@ REGEX_AFTER_WORD = {"return", "typeof", "case", "do", "else", "in", "of", "new",
 def c_like_scan(src, spec, strings):
     n = len(src)
     i, prev, word = 0, "", ""
-    holes = []
+    holes, heredocs = [], []
 
     def literal(j, s):
         nonlocal prev, word
@@ -223,9 +227,20 @@ def c_like_scan(src, spec, strings):
 
     while i < n:
         c = src[i]
+        if c == "\n" and heredocs:
+            i = heredoc_end(src, i + 1, heredocs)
+            heredocs = []
+            continue
         if c.isspace():
             i += 1
             continue
+        if spec.get("heredoc") and src.startswith("<<", i) and not src.startswith("<<<", i):
+            m = HEREDOC.match(src, i)
+            if m:
+                heredocs.append(m.group(2))
+                i = m.end()
+                prev, word = '"', ""
+                continue
         if holes and c == "{":
             holes[-1][1] += 1
         elif holes and c == "}":
@@ -257,9 +272,25 @@ def c_like_scan(src, spec, strings):
         i += 1
 
 
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+
+
+def heredoc_end(src, i, words):
+    """Skip the bodies of the heredocs opened on the line before i, in order."""
+    for word in words:
+        while i < len(src):
+            j = src.find("\n", i)
+            j = len(src) if j < 0 else j
+            line, i = src[i:j], j + 1
+            if line.strip() == word:
+                break
+    return min(i, len(src))
+
+
 def comment_end(src, i, spec):
+    starts = spec.get("word_start")
     for opener in spec.get("line", ()):
-        if src.startswith(opener, i):
+        if src.startswith(opener, i) and (starts is None or i == 0 or src[i - 1] in starts):
             j = src.find("\n", i)
             return len(src) if j < 0 else j
     for opener, closer in spec.get("block", ()):
@@ -374,13 +405,152 @@ JAVASCRIPT_CASES = [
     ('// @ts-ignore\n/* eslint-disable */\nx(/*#__PURE__*/ y()); // x', ["// x"]),
 ]
 
+def line_lexer(scan, directive=None):
+    def lex(src):
+        for line, text in scan(src):
+            if not (directive and directive.match(text)):
+                yield line, text
+    return lex
+
+
+YAML_BLOCK = re.compile(r"(?:^|[:-])\s+[|>][0-9+-]*$|^[|>][0-9+-]*$")
+
+
+def yaml_scan(src):
+    block = None
+    for n, line in enumerate(src.split("\n"), 1):
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None:
+            if not line.strip() or indent > block:
+                continue
+            block = None
+        code, at = yaml_split(line)
+        if at is not None:
+            yield n, line[at:].rstrip()
+        if YAML_BLOCK.search(code.strip()):
+            prefix = re.match(r"\s*(?:-\s+)*", code).group(0)
+            keyed = ":" in code[len(prefix):]
+            block = len(prefix) if keyed or len(prefix) == indent else len(prefix) - 2
+
+
+def yaml_split(line):
+    """(code, index of the comment or None): # after a space, outside quotes."""
+    quote, last, j = None, "", 0
+    while j < len(line):
+        c = line[j]
+        if quote == "'":
+            if c == "'":
+                if line.startswith("''", j):
+                    j += 1
+                else:
+                    quote = None
+        elif quote == '"':
+            if c == "\\":
+                j += 1
+            elif c == '"':
+                quote = None
+        elif c in "'\"" and last in ("", ":", "-", "[", "{", ",", "?"):
+            quote = c
+        elif c == "#" and (j == 0 or line[j - 1] in " \t"):
+            return line[:j], j
+        if not quote and not c.isspace():
+            last = c
+        j += 1
+    return line, None
+
+
+def dockerfile_scan(src):
+    for n, line in enumerate(src.split("\n"), 1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            yield n, stripped
+
+
+SHELL = {
+    "line": ("#",),
+    "word_start": " \t\n;|&()",
+    "strings": (("'", "'", False, True, None), ('"', '"', True, True, None)),
+    "heredoc": True,
+    "directive": re.compile(r"#!|#\s*shellcheck\s"),
+}
+
+SHELL_CASES = [
+    ('echo a # x', ["# x"]),
+    ('echo $# ${#a} a#b "c # d" \'e # f\' # x', ["# x"]),
+    ('#!/bin/sh\n# shellcheck disable=SC2086\nf() { :; } # x', ["# x"]),
+    ('cat <<EOF > a # x\n# not a comment\nEOF\necho b # y', ["# x", "# y"]),
+    ("cat <<-'END'\n\t# no\n\tEND\n# z", ["# z"]),
+    ('a=1;# x\nb=$((1<<2)) # y', ["# x", "# y"]),
+    ('KEY=value # x\n# y\nURL="a#b"', ["# x", "# y"]),
+]
+
+YAML_DIRECTIVE = re.compile(r"#cloud-config$|#\s*(yamllint|yaml-language-server:|\$schema)")
+
+YAML_CASES = [
+    ('a: b # x', ["# x"]),
+    ('a: b#c\nd: "e # f" # x\ng: \'h # i\' # y', ["# x", "# y"]),
+    ("a: 'it''s # no' # x", ["# x"]),
+    ('# yamllint disable\na: 1', []),
+    ('#cloud-config\nname: a (b, #1) # x', ["#1) # x"]),
+    ("run: |\n  # shell, block text\n  echo # no\nb: 1 # x", ["# x"]),
+    ("- run: >-\n    # no\n  name: x # y\n# z", ["# y", "# z"]),
+    ("a: don't # x", ["# x"]),
+    ("- |\n  # no\n- b # x", ["# x"]),
+]
+
+DOCKERFILE_DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)=")
+
+DOCKERFILE_CASES = [
+    ('# syntax=docker/dockerfile:1\nFROM a\n# x\nRUN echo "#no" # stays shell text', ["# x"]),
+    ('  # y\nENV A=b#c', ["# y"]),
+]
+
+TERRAFORM = {
+    "line": ("#", "//"),
+    "block": (("/*", "*/"),),
+    "strings": (('"', '"', True, False, "${"),),
+    "heredoc": True,
+    "directive": re.compile(r"(#|//)\s*(tflint-ignore|checkov:skip|trivy:ignore|tfsec:ignore)"),
+}
+
+TERRAFORM_CASES = [
+    ('a = "b # c" # x\n// y\n/* z */', ["# x", "// y", "/* z */"]),
+    ('a = "${b} // no" # x', ["# x"]),
+    ('a = <<-EOT\n  # no\n  EOT\n# x', ["# x"]),
+    ('# tflint-ignore: rule\na = 1', []),
+]
+
+BICEP = {
+    "line": ("//",),
+    "block": (("/*", "*/"),),
+    "strings": (("\'\'\'", "\'\'\'", False, True, None), ("'", "'", True, False, "${")),
+}
+
+BICEP_CASES = [
+    ("var a = 'b // c' // x", ["// x"]),
+    ("var a = '${b /* h */}' // x", ["/* h */", "// x"]),
+    ("var a = \'\'\'\n// no\n\'\'\' // x\n#disable-next-line r", ["// x"]),
+]
+
 LANGUAGES = {
+    "bicep": (["*.bicep", "*.bicepparam"], c_like(BICEP), BICEP_CASES),
     "csharp": (["*.cs"], csharp_comments, CSHARP_CASES),
+    "dockerfile": (["*Dockerfile", "*Dockerfile.*", "*.dockerfile"],
+                   line_lexer(dockerfile_scan, DOCKERFILE_DIRECTIVE), DOCKERFILE_CASES),
     "go": (["*.go"], c_like(GO), GO_CASES),
     "javascript": (["*.js", "*.mjs", "*.cjs", "*.jsx"], c_like(JAVASCRIPT), JAVASCRIPT_CASES),
     "python": (["*.py", "*.pyi"], c_like(PYTHON), PYTHON_CASES),
+    "shell": (["*.sh", "*.bash", "*.zsh", "*.env", "*.env.*"], c_like(SHELL), SHELL_CASES),
+    "terraform": (["*.tf", "*.tfvars", "*.hcl"], c_like(TERRAFORM), TERRAFORM_CASES),
     "typescript": (["*.ts", "*.mts", "*.cts", "*.tsx"], c_like(JAVASCRIPT), []),
+    "yaml": (["*.yml", "*.yaml"], line_lexer(yaml_scan, YAML_DIRECTIVE), YAML_CASES),
 }
+
+SHEBANGS = [
+    (re.compile(r"#!.*\b(ba|z|da|k)?sh\b"), "shell"),
+    (re.compile(r"#!.*\bpython"), "python"),
+    (re.compile(r"#!.*\bnode\b"), "javascript"),
+]
 
 COMMENTS_ADVICE = """\
 Why: a comment is a second copy of what the code says, and nothing keeps the
@@ -478,12 +648,28 @@ def pointer_only(text):
     return bool(words) and all(POINTER.match(w) for w in words if w)
 
 
+def by_shebang():
+    """Extensionless tracked scripts, keyed by the language their #! line names."""
+    found = defaultdict(list)
+    for path in tracked([]):
+        if "." in os.path.basename(path):
+            continue
+        with open(path, "rb") as f:
+            first = f.readline(200).decode("utf-8", "replace")
+        for pattern, lang in SHEBANGS:
+            if pattern.match(first):
+                found[lang].append(path)
+                break
+    return found
+
+
 def scan_comments(langs, directives=()):
     directives = [re.compile(d) for d in directives]
+    scripts = by_shebang()
     found = []
     for lang in langs:
         globs, lexer, _ = LANGUAGES[lang]
-        for path in tracked(globs):
+        for path in tracked(globs) + scripts[lang]:
             with open(path, encoding="utf-8-sig", errors="replace") as f:
                 src = f.read()
             for line, text in lexer(src):
