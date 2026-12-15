@@ -11,8 +11,8 @@ comment or Markdown line the base did not have. Existing ones may stay, and
 deleting them is always free; adding or rewording one needs a reviewer.
 
   ppf.py comments [--base <ref>]     fail on new or changed comments
-                                     (C#, Go, JS/TS, Python, Ruby, shell, YAML, Dockerfile,
-                                      Terraform, Bicep)
+                                     (C#, Elixir, Go, JS/TS, Python, Ruby, shell, YAML,
+                                      Dockerfile, Terraform, Bicep)
   ppf.py markdown [--base <ref>]     fail on new or changed Markdown lines
   ppf.py <check> --accept            pass anyway; CI sets it on a reviewer's signal
   ppf.py <check> --list              every comment or line there is today
@@ -191,6 +191,9 @@ def c_like(spec):
                  `$#` and `a#b` are not comments); any position when absent
       heredoc    True where <<WORD starts a literal that ends at a WORD line, or
                  the pattern that opens one (WORD in its group 2)
+      literal    function (src, i) giving the (start of the body, strings entry)
+                 of a literal no fixed opener describes; the entry is None for a
+                 literal that has no body, and its close may be a pattern
       directive  regex for comments that are instructions to a tool, not prose
       generated  regex that marks a whole file as generated
     """
@@ -254,6 +257,13 @@ def c_like_scan(src, spec, strings):
             yield i, src[i:end]
             i = end
             continue
+        opened = spec["literal"](src, i) if "literal" in spec else None
+        if opened:
+            i, s = opened
+            prev, word = '"', ""
+            if s:
+                i = literal(i, s)
+            continue
         s = next((s for s in strings if src.startswith(s[0], i)), None)
         if s:
             i = literal(i + len(s[0]), s)
@@ -307,9 +317,13 @@ def literal_end(src, i, s):
     n = len(src)
     while i < n:
         if escapes and src[i] == "\\":
-            i += 2
+            i += 1 if isinstance(close, re.Pattern) and src.startswith("\n", i + 1) else 2
             continue
-        if src.startswith(close, i):
+        if isinstance(close, re.Pattern):
+            m = close.match(src, i)
+            if m:
+                return m.end(), False
+        elif src.startswith(close, i):
             return i + len(close), False
         if hole and src.startswith(hole, i):
             return i + len(hole), True
@@ -409,6 +423,49 @@ RUBY_CASES = [
     ('=begin\nno # no\n=end\na = 1 # x', ["=begin\nno # no\n=end", "# x"]),
     ('#!/usr/bin/env ruby\n# frozen_string_literal: true\n# -*- coding: utf-8 -*-\nx # rubocop:disable Foo', []),
     ('# typed: strict\nx # standard:disable Bar\ndef a; end # :nodoc:\n# z', ["# z"]),
+]
+
+ELIXIR_SIGIL = re.compile(r"~([a-z]|[A-Z][A-Z0-9]*)(\"\"\"|'''|[\[({<|/\"'])")
+ELIXIR_CHAR = re.compile(r"\?(\\.|.)", re.S)
+ELIXIR_HEREDOC_END = {q: re.compile(rf"\n[ \t]*{q}") for q in ('"""', "'''")}
+
+
+def elixir_literal(src, i):
+    if src[i] == "?" and not (i and (src[i - 1].isalnum() or src[i - 1] == "_")):
+        m = ELIXIR_CHAR.match(src, i)
+        return (m.end(), None) if m else None
+    sigil = ELIXIR_SIGIL.match(src, i) if src[i] == "~" else None
+    opener = sigil.group(2) if sigil else src[i:i + 3]
+    if not sigil and opener not in ELIXIR_HEREDOC_END:
+        return None
+    close = ELIXIR_HEREDOC_END.get(opener) or dict(PERCENT_PAIRS).get(opener, opener)
+    hole = None if sigil and sigil.group(1)[0].isupper() else "#{"
+    return (sigil.end() if sigil else i + 3), (opener, close, True, True, hole)
+
+
+ELIXIR = {
+    "line": ("#",),
+    "strings": (('"', '"', True, True, "#{"), ("'", "'", True, True, "#{")),
+    "literal": elixir_literal,
+    "directive": re.compile(r"#!|#\s*(credo:|sobelow_skip|coveralls-ignore|styler:|quokka:)"),
+}
+
+ELIXIR_CASES = [
+    ('a = 1 # x', ["# x"]),
+    ('s = "a # b #{c # h\n} d" # x', ["# h", "# x"]),
+    ('s = "#{h["k"]}#" # x', ["# x"]),
+    ('s = "#{%{a: "}"}.a} # no" # x', ["# x"]),
+    ('c = \'a # #{b}\' # x', ["# x"]),
+    ('[?#, ?", ?\', ?\\", ?\\\\] # x', ["# x"]),
+    ('if ok?, do: valid?("#") # x', ["# x"]),
+    ('r = ~r/#\\/#/ # x\nw = ~w[a #b]a # y', ["# x", "# y"]),
+    ('s = ~s(a #{f(")")} # no) # x', ["# x"]),
+    ('s = ~S(a #{ \\) # no) # x', ["# x"]),
+    ('h = ~HTML|# no| # x', ["# x"]),
+    ('@doc """\n# no\n    iex> """\n# no #{a # h\n}\n""" # x', ["# h", "# x"]),
+    ('s = ~S"""\n# no #{\n\\\n""" # x', ["# x"]),
+    ("s = '''\n# no\n  '''\n# x", ["# x"]),
+    ('#!/usr/bin/env elixir\n# credo:disable-for-next-line\n# sobelow_skip ["XSS"]\na', []),
 ]
 
 JAVASCRIPT = {
@@ -569,6 +626,7 @@ LANGUAGES = {
     "csharp": (["*.cs"], csharp_comments, CSHARP_CASES),
     "dockerfile": (["*Dockerfile", "*Dockerfile.*", "*.dockerfile"],
                    line_lexer(dockerfile_scan, DOCKERFILE_DIRECTIVE), DOCKERFILE_CASES),
+    "elixir": (["*.ex", "*.exs"], c_like(ELIXIR), ELIXIR_CASES),
     "go": (["*.go"], c_like(GO), GO_CASES),
     "javascript": (["*.js", "*.mjs", "*.cjs", "*.jsx"], c_like(JAVASCRIPT), JAVASCRIPT_CASES),
     "python": (["*.py", "*.pyi"], c_like(PYTHON), PYTHON_CASES),
@@ -585,6 +643,7 @@ SHEBANGS = [
     (re.compile(r"#!.*\bpython"), "python"),
     (re.compile(r"#!.*\bruby\b"), "ruby"),
     (re.compile(r"#!.*\bnode\b"), "javascript"),
+    (re.compile(r"#!.*\belixir\b"), "elixir"),
 ]
 
 COMMENTS_ADVICE = """\
