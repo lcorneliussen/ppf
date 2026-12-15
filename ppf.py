@@ -693,6 +693,10 @@ When you meet a copy or a contradiction:
   - Never add a caveat explaining stale prose. Never edit only the copy.
   - State each agent rule once; replace a repeat with a pointer to it.
 
+When you change code, delete the comments beside it that only explain it. Put
+what is still worth knowing where new knowledge goes. A change that leaves
+fewer comments than it found is a good one.
+
 Where new knowledge goes:
   what the code does       -> names and types
   what it must keep doing  -> a test whose name says it
